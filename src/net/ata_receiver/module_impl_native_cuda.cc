@@ -310,6 +310,16 @@ Result AtaReceiverImplNativeCuda::createInternal() {
 }
 
 Result AtaReceiverImplNativeCuda::destroy() {
+    // Device resources (scatter stream, staging events, block events) are freed
+    // below and in AtaReceiverImpl::destroy(). Bind the correct device first so
+    // those calls do not run against the calling thread's default device.
+    const auto deviceStatus = cudaSetDevice(static_cast<int>(gpuDeviceId));
+    if (deviceStatus != cudaSuccess) {
+        JST_ERROR("[MODULE_ATA_RECEIVER_NATIVE_CUDA] Failed to set CUDA device during ATA receiver teardown ({}); "
+                  "device resources may leak.",
+                  cudaGetErrorString(deviceStatus));
+    }
+
     stopThreads();
 
     scatterPool.drain();
@@ -391,6 +401,10 @@ Result AtaReceiverImplNativeCuda::receiveLoop() {
 }
 
 Result AtaReceiverImplNativeCuda::burstCollectorLoop() {
+    JST_CUDA_CHECK(cudaSetDevice(static_cast<int>(gpuDeviceId)), [&] {
+        JST_ERROR("[MODULE_ATA_RECEIVER_NATIVE_CUDA] Failed to set CUDA device for ATA burst collector thread: {}", err);
+    });
+
     std::chrono::microseconds totalRuntime(0);
     U64 numIterations = 1;
 
