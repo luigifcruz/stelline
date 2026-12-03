@@ -480,6 +480,48 @@ def cleanup():
 _bridge.start()
 )NEXUSPY";
 
+// Renders `value` as a double-quoted Python string literal so a URL coming from
+// block configuration cannot terminate the literal and inject Python source.
+// Only characters that are special inside a Python string literal are escaped;
+// the decoded value stays byte-for-byte identical to the input for ASCII URLs.
+std::string ToPythonStringLiteral(const std::string& value) {
+    std::string literal;
+    literal.reserve(value.size() + 2);
+    literal.push_back('"');
+
+    for (const char character : value) {
+        switch (character) {
+            case '\\':
+                literal += "\\\\";
+                break;
+            case '"':
+                literal += "\\\"";
+                break;
+            case '\n':
+                literal += "\\n";
+                break;
+            case '\r':
+                literal += "\\r";
+                break;
+            case '\t':
+                literal += "\\t";
+                break;
+            default: {
+                const auto byte = static_cast<unsigned char>(character);
+                if (byte < 0x20 || byte == 0x7f) {
+                    literal += jst::fmt::format("\\x{:02x}", static_cast<unsigned>(byte));
+                } else {
+                    literal.push_back(character);
+                }
+                break;
+            }
+        }
+    }
+
+    literal.push_back('"');
+    return literal;
+}
+
 }  // namespace
 
 struct NexusBridgeImplPython : public NexusBridgeImpl,
@@ -501,7 +543,7 @@ Result NexusBridgeImplPython::create() {
 
 Result NexusBridgeImplPython::loadCompute() {
     JST_CHECK(createCompute(kNexusBridgePythonCode,
-                            {{"NEXUS_URL", jst::fmt::format("\"{}\"", url)}},
+                            {{"NEXUS_URL", ToPythonStringLiteral(url)}},
                             {},
                             inputs(),
                             {},
