@@ -285,7 +285,7 @@ TEST_CASE("FBH5 writer records RF start time, sample time, and channel frequenci
         deviceInputs["buffer"].requested("source", "buffer");
         Blocks::Duplicate deviceConfig;
         deviceConfig.outputDevice = "cuda";
-        deviceConfig.hostAccessible = false;
+        deviceConfig.residency = "device";
         REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
         TensorMap inputs;
@@ -417,7 +417,7 @@ TEST_CASE("FBH5 writer keeps the destination when it cannot replace it",
     deviceInputs["buffer"].requested("source", "buffer");
     Blocks::Duplicate deviceConfig;
     deviceConfig.outputDevice = "cuda";
-    deviceConfig.hostAccessible = false;
+    deviceConfig.residency = "device";
     REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
     TensorMap inputs;
@@ -491,7 +491,7 @@ TEST_CASE("FBH5 writer publishes nothing until a block is recorded",
     deviceInputs["buffer"].requested("source", "buffer");
     Blocks::Duplicate deviceConfig;
     deviceConfig.outputDevice = "cuda";
-    deviceConfig.hostAccessible = false;
+    deviceConfig.residency = "device";
     REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
     TensorMap inputs;
@@ -557,7 +557,7 @@ TEST_CASE("FBH5 writer records without azimuth and elevation",
         deviceInputs["buffer"].requested("source", "buffer");
         Blocks::Duplicate deviceConfig;
         deviceConfig.outputDevice = "cuda";
-        deviceConfig.hostAccessible = false;
+        deviceConfig.residency = "device";
         REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
         TensorMap inputs;
@@ -630,7 +630,7 @@ TEST_CASE("FBH5 reader returns what the writer recorded, including padded rows",
         deviceInputs["buffer"].requested("source", "buffer");
         Blocks::Duplicate deviceConfig;
         deviceConfig.outputDevice = "cuda";
-        deviceConfig.hostAccessible = false;
+        deviceConfig.residency = "device";
         REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
         TensorMap inputs;
@@ -731,7 +731,7 @@ void RecordBand(const std::filesystem::path& path,
     deviceInputs["buffer"].requested("scale", "product");
     Blocks::Duplicate deviceConfig;
     deviceConfig.outputDevice = "cuda";
-    deviceConfig.hostAccessible = false;
+    deviceConfig.residency = "device";
     REQUIRE(flowgraph.blockCreate("device", deviceConfig, deviceInputs, DeviceType::CUDA) == Result::SUCCESS);
 
     TensorMap writerInputs;

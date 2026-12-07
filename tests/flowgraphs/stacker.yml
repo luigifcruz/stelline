@@ -45,7 +45,7 @@ graph:
     provider: generic
     config:
       outputDevice: cuda
-      hostAccessible: true
+      residency: host
     input:
       buffer: '${graph.shaped_input.output.buffer}'
     meta:
@@ -97,7 +97,7 @@ graph:
     provider: generic
     config:
       outputDevice: cpu
-      hostAccessible: true
+      residency: host
     input:
       buffer: '${graph.cuda_dut.output.buffer}'
     meta:

@@ -115,7 +115,7 @@ Result Fbh5WriterImpl::create() {
     }
     if (plan.copy) {
         duplicateConfig->outputDevice = "cuda";
-        duplicateConfig->hostAccessible = false;
+        duplicateConfig->residency = "device";
         JST_CHECK(moduleCreate("duplicate", duplicateConfig, {
             {"buffer", input}
         }));
