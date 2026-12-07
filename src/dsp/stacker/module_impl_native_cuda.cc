@@ -211,7 +211,7 @@ Result StackerImplNativeCuda::computeSubmit(const cudaStream_t& stream) {
                 widthByteSize,
                 widthByteSize,
                 height,
-                cudaMemcpyDeviceToDevice,
+                cudaMemcpyDefault,
                 stream
             ), [&] {
             JST_ERROR("[MODULE_STACKER_NATIVE_CUDA] Failed to copy to the output buffer: {}.", err);

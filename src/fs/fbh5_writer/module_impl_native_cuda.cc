@@ -92,8 +92,8 @@ Result Fbh5WriterImplNativeCuda::computeSubmit(const cudaStream_t& stream) {
             JST_ERROR("[MODULE_FBH5_WRITER_NATIVE_CUDA] Failed to inspect the input buffer before GDS registration: {}.",
                       err);
         });
-        if (attributes.type == cudaMemoryTypeManaged) {
-            JST_ERROR("[MODULE_FBH5_WRITER_NATIVE_CUDA] GDS registration requires device memory, but the input buffer uses managed memory. Set the upstream CUDA output memory residency to Device.");
+        if (attributes.type != cudaMemoryTypeDevice) {
+            JST_ERROR("[MODULE_FBH5_WRITER_NATIVE_CUDA] GDS registration requires device memory, but the input buffer lives in host or managed memory. Set the upstream CUDA output memory residency to Device.");
             return Result::ERROR;
         }
 
