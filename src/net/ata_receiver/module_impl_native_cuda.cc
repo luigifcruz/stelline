@@ -131,6 +131,15 @@ Result AtaReceiverImplNativeCuda::validate() {
         return Result::ERROR;
     }
 
+    const U64 runtimeDeviceId = Backend::State<DeviceType::CUDA>()->getDeviceId();
+    if (config.gpuDeviceId != runtimeDeviceId) {
+        JST_ERROR("[MODULE_ATA_RECEIVER_NATIVE_CUDA] GPU Device ID {} does not match the CUDA device {} "
+                  "that CyberEther runs on. Set GPU Device ID to {} or select the matching GPU in "
+                  "CyberEther's settings.",
+                  config.gpuDeviceId, runtimeDeviceId, runtimeDeviceId);
+        return Result::ERROR;
+    }
+
     if (config.packetsPerBurst > static_cast<U64>(std::numeric_limits<int>::max()) ||
         config.maxConcurrentBursts > std::numeric_limits<std::size_t>::max() ||
         config.maxConcurrentBlocks > std::numeric_limits<std::size_t>::max()) {
