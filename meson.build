@@ -22,6 +22,12 @@ plugin_summary = 'GPU-accelerated radio astronomy blocks for the Allen Telescope
 plugin_author = 'Stelline'
 plugin_license = 'MIT'
 plugin_description = import('fs').read('description.md').strip()
+plugin_diagram = '\n'.join([
+    'rx[ATA Receiver] --> ch[Channelizer]',
+    'ch --> bf[Beamformer]',
+    'bf --> det[Detector]',
+    'det --> fbh5[FBH5 Writer]',
+])
 
 #
 # CyberEther
@@ -173,6 +179,7 @@ plugin_bundle_args = [
     '--author', plugin_author,
     '--license', plugin_license,
     '--description', plugin_description,
+    '--diagram', plugin_diagram,
     '--version', meson.project_version(),
     '--cyberether', cyberether_version,
     '--build', cyberether_build_id,
