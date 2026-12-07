@@ -1,7 +1,7 @@
 project(
     'stelline',
     ['cpp', 'cuda'],
-    version: '1.0.0',
+    version: '1.0.1',
     meson_version: '>=1.11.0',
     default_options: [
         'cpp_std=c++20',
