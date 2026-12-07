@@ -94,7 +94,7 @@ graph:
     runtime: native
     provider: generic
     config:
-      hostAccessible: true
+      residency: host
       outputDevice: cpu
     input:
       buffer: '${graph.slice.output.buffer}'

@@ -20,7 +20,7 @@ Packets older than the eviction cutoff are dropped and counted, which makes late
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `interfaceAddress` | string | | Address of the network interface that joins the multicast groups. |
-| `gpuDeviceId` | integer | `0` | The CUDA device that receives the payloads and runs the gather kernel. |
+| `gpuDeviceId` | integer | `0` | The CUDA device that receives the payloads and runs the gather kernel. Must match the CUDA device CyberEther runs on, which follows the GPU selected in its settings. |
 | `masterCore` | integer | `0` | The CPU core pinned to the receiver control thread. |
 | `workerCores` | list of integers | | The CPU cores pinned to the packet reception workers. At least one is required. |
 | `subscriptions` | string | | Multicast subscriptions, one per line (see below). |
