@@ -14,6 +14,8 @@ It is important to validate that the server is configured correctly before runni
 
 ```
 Bios> Advanced> PCIe/PCI/PnP Configuration> ASPM Support> Disabled
+Bios> Advanced> PCIe/PCI/PnP Configuration> Above 4G Decoding> Enabled
+Bios> Advanced> PCIe/PCI/PnP Configuration> Re-Size BAR Support> Enabled
 Bios> Advanced> Global C-State Control> Disabled
 Bios> Advanced> ACPI Settings> ACPI SRAT L3 Cache As NUMA Domain > Disable
 Bios> Advanced> North Bridge(NB) Configuration> ACS Enable> Disabled
@@ -24,7 +26,7 @@ Bios> Advanced> North Bridge(NB) Configuration> IOMMU> Disabled
 
 As previously discussed, this is not a hard requirement for Stelline but it's highly recommended for the best performance.
 
-Most servers come with resizable BAR disabled by default. It's necessary to go to the BIOS to enable this feature. On Supermicro machines, navigate to Advanced > PCIe Configuration > \[Re-Size BAR Support > Enabled\] and \[Above 4G Decoding > Enabled\]. To validate if this worked, follow the verification instructions below.
+Most servers come with resizable BAR disabled by default. It's necessary to go to the BIOS to enable this feature. On Supermicro machines, navigate to Advanced > PCIe/PCI/PnP Configuration > \[Re-Size BAR Support > Enabled\] and \[Above 4G Decoding > Enabled\]. To validate if this worked, follow the verification instructions below.
 
 Beware that servers with Broadcom PCIe switches do not support this feature. It's listed as supported, and even available in the server BIOS as an option, but it's actually not and will break the system. Check the [Validated Hardware](/docs/validated-hardware) page for more information about this issue.
 
