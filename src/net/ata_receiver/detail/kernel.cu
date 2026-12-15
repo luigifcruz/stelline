@@ -64,20 +64,48 @@ __global__ void AtaScatterKernel(const void* const* inputs,
     }
 }
 
-constexpr unsigned kRowWidth = 16 * 2;
-constexpr unsigned kWarpsPerPacket = 8;
+constexpr unsigned kThreadsPerPacket = 256;
 
-// One CTA per [1, 96, 16, 2] CI8 packet. The destination already includes the
-// antenna, channel and time offsets. Each warp copies one 16 x 2 channel row.
-__global__ void ScatterCI8x96x16x2(const void* const* inputs,
-                                   void* const* outputs,
-                                   U64 channelStride) {
-    const auto* src = static_cast<const char2*>(inputs[blockIdx.x]);
-    auto* dst = static_cast<char2*>(outputs[blockIdx.x]);
-    const unsigned lane = threadIdx.x % kRowWidth;
-    for (unsigned channel = threadIdx.x / kRowWidth; channel < 96; channel += kWarpsPerPacket) {
-        dst[channel * channelStride + lane] = src[channel * kRowWidth + lane];
+// One CTA per dual-polarization packet. The destination already includes the
+// antenna, channel and time offsets. A 96 MHz row fills one warp; the entire
+// 16 MHz packet is a single contiguous row.
+template<typename DstType, unsigned Channels, unsigned Samples>
+__global__ void ScatterPacket(const void* const* inputs,
+                              void* const* outputs,
+                              U64 channelStride) {
+    constexpr unsigned rowWidth = Samples * 2;
+    const auto* src = static_cast<const cuda::std::complex<int8_t>*>(inputs[blockIdx.x]);
+    auto* dst = static_cast<DstType*>(outputs[blockIdx.x]);
+    for (unsigned i = threadIdx.x; i < Channels * rowWidth; i += kThreadsPerPacket) {
+        const U64 dstOffset = (i / rowWidth) * channelStride + i % rowWidth;
+        dst[dstOffset] = convertSample<DstType>(src[i]);
     }
+}
+
+template<typename DstType>
+cudaError_t LaunchTypedScatter(const void* const* inputs,
+                               void* const* outputs,
+                               U64 numberOfPackets,
+                               const AtaReceiverBlockGeometry& totalShape,
+                               const AtaReceiverBlockGeometry& partialShape,
+                               cudaStream_t stream) {
+    const bool singleAntennaDualPol = partialShape.numberOfAntennas == 1 &&
+                                      partialShape.numberOfPolarizations == 2 &&
+                                      totalShape.numberOfPolarizations == 2;
+    const U64 channelStride = totalShape.numberOfSamples * totalShape.numberOfPolarizations;
+    if (singleAntennaDualPol && partialShape.numberOfChannels == 96 && partialShape.numberOfSamples == 16) {
+        ScatterPacket<DstType, 96, 16><<<numberOfPackets, kThreadsPerPacket, 0, stream>>>(
+            inputs, outputs, channelStride);
+    } else if (singleAntennaDualPol && partialShape.numberOfChannels == 1 && partialShape.numberOfSamples == 512) {
+        ScatterPacket<DstType, 1, 512><<<numberOfPackets, kThreadsPerPacket, 0, stream>>>(
+            inputs, outputs, channelStride);
+    } else {
+        const dim3 threadsPerBlock(256, 1, 1);
+        const dim3 blocksPerGrid((numberOfPackets + threadsPerBlock.x - 1) / threadsPerBlock.x, 1, 1);
+        AtaScatterKernel<DstType><<<blocksPerGrid, threadsPerBlock, 0, stream>>>(
+            inputs, outputs, numberOfPackets, totalShape, partialShape);
+    }
+    return cudaGetLastError();
 }
 
 }  // namespace
@@ -89,35 +117,14 @@ cudaError_t LaunchAtaScatterKernel(const void* const* inputs,
                                    const AtaReceiverBlockGeometry& partialShape,
                                    const std::string& outputType,
                                    cudaStream_t stream) {
-    const dim3 threadsPerBlock(256, 1, 1);
-    const dim3 blocksPerGrid((numberOfPackets + threadsPerBlock.x - 1) / threadsPerBlock.x, 1, 1);
-
     if (outputType == "CI8") {
-        if (partialShape.numberOfAntennas == 1 && partialShape.numberOfChannels == 96 &&
-            partialShape.numberOfSamples == 16 && partialShape.numberOfPolarizations == 2 &&
-            totalShape.numberOfPolarizations == 2) {
-            ScatterCI8x96x16x2<<<numberOfPackets, kWarpsPerPacket * kRowWidth, 0, stream>>>(
-                inputs, outputs, totalShape.numberOfSamples * 2);
-            return cudaGetLastError();
-        }
-
-        AtaScatterKernel<cuda::std::complex<int8_t>><<<blocksPerGrid, threadsPerBlock, 0, stream>>>(
-            inputs,
-            outputs,
-            numberOfPackets,
-            totalShape,
-            partialShape);
-        return cudaGetLastError();
+        return LaunchTypedScatter<cuda::std::complex<int8_t>>(
+            inputs, outputs, numberOfPackets, totalShape, partialShape, stream);
     }
 
     if (outputType == "CF32") {
-        AtaScatterKernel<cuda::std::complex<float>><<<blocksPerGrid, threadsPerBlock, 0, stream>>>(
-            inputs,
-            outputs,
-            numberOfPackets,
-            totalShape,
-            partialShape);
-        return cudaGetLastError();
+        return LaunchTypedScatter<cuda::std::complex<float>>(
+            inputs, outputs, numberOfPackets, totalShape, partialShape, stream);
     }
 
     return cudaErrorNotSupported;
