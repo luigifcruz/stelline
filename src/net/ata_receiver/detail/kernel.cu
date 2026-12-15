@@ -2,8 +2,6 @@
 
 #include <cuda/std/complex>
 
-// TODO: Make it faster.
-
 namespace Jetstream::Modules {
 
 namespace {
@@ -66,6 +64,22 @@ __global__ void AtaScatterKernel(const void* const* inputs,
     }
 }
 
+constexpr unsigned kRowWidth = 16 * 2;
+constexpr unsigned kWarpsPerPacket = 8;
+
+// One CTA per [1, 96, 16, 2] CI8 packet. The destination already includes the
+// antenna, channel and time offsets. Each warp copies one 16 x 2 channel row.
+__global__ void ScatterCI8x96x16x2(const void* const* inputs,
+                                   void* const* outputs,
+                                   U64 channelStride) {
+    const auto* src = static_cast<const char2*>(inputs[blockIdx.x]);
+    auto* dst = static_cast<char2*>(outputs[blockIdx.x]);
+    const unsigned lane = threadIdx.x % kRowWidth;
+    for (unsigned channel = threadIdx.x / kRowWidth; channel < 96; channel += kWarpsPerPacket) {
+        dst[channel * channelStride + lane] = src[channel * kRowWidth + lane];
+    }
+}
+
 }  // namespace
 
 cudaError_t LaunchAtaScatterKernel(const void* const* inputs,
@@ -79,6 +93,14 @@ cudaError_t LaunchAtaScatterKernel(const void* const* inputs,
     const dim3 blocksPerGrid((numberOfPackets + threadsPerBlock.x - 1) / threadsPerBlock.x, 1, 1);
 
     if (outputType == "CI8") {
+        if (partialShape.numberOfAntennas == 1 && partialShape.numberOfChannels == 96 &&
+            partialShape.numberOfSamples == 16 && partialShape.numberOfPolarizations == 2 &&
+            totalShape.numberOfPolarizations == 2) {
+            ScatterCI8x96x16x2<<<numberOfPackets, kWarpsPerPacket * kRowWidth, 0, stream>>>(
+                inputs, outputs, totalShape.numberOfSamples * 2);
+            return cudaGetLastError();
+        }
+
         AtaScatterKernel<cuda::std::complex<int8_t>><<<blocksPerGrid, threadsPerBlock, 0, stream>>>(
             inputs,
             outputs,
