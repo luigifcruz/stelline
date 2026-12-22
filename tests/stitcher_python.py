@@ -102,6 +102,27 @@ class StitcherTest(unittest.TestCase):
             self.assertEqual(int(mask[:, :, 0:4].sum() + mask[:, :, 8:12].sum()), 0)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.fbh5", "b.fbh5", "c.fbh5", "out.fbh5"])
 
+    def test_preserves_driftscan_without_equatorial_coordinates(self):
+        for band in (0, 1):
+            path = self.path(f"{band}.fbh5")
+            write_band(path, band=band, fch1=1000.0 + band, foff=0.25, start=0, rows=4)
+            with h5py.File(path, "r+") as handle:
+                attrs = handle["data"].attrs
+                attrs["phase_center_mode"] = np.bytes_(b"driftscan")
+                attrs["src_raj"] = attrs["src_dej"] = np.nan
+                attrs["az_start"] = 180.0
+                attrs["za_start"] = 30.0
+
+        status, error = self.run_cli(self.path("out.fbh5"), self.path("0.fbh5"), self.path("1.fbh5"))
+        self.assertEqual(status, 0, error)
+        with h5py.File(self.path("out.fbh5"), "r") as handle:
+            attrs = handle["data"].attrs
+            self.assertEqual(attrs["phase_center_mode"], b"driftscan")
+            self.assertTrue(np.isnan(attrs["src_raj"]))
+            self.assertTrue(np.isnan(attrs["src_dej"]))
+            self.assertEqual(attrs["az_start"], 180.0)
+            self.assertEqual(attrs["za_start"], 30.0)
+
     def test_keeps_descending_frequency_order(self):
         write_band(self.path("high.fbh5"), band=1, fch1=1002.0, foff=-0.25, start=0, rows=4, ibeam=7)
         write_band(self.path("low.fbh5"), band=2, fch1=1001.0, foff=-0.25, start=0, rows=4, ibeam=8)

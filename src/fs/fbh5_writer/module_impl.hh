@@ -15,6 +15,7 @@ extern "C" {
 #include <jetstream/detail/module_impl.hh>
 #include <jetstream/tools/snapshot.hh>
 
+#include "../phase_center.hh"
 #include "../recording_source.hh"
 #include "../recording_timeline.hh"
 
@@ -42,7 +43,7 @@ struct Fbh5WriterImpl : public Module::Impl, public DynamicConfig<Fbh5Writer> {
 
  protected:
     Result loadHeaderMetadata(const Tensor& input);
-    Result loadPointing();
+    Result loadPointing(U64 timestamp);
     Result planBlock(const Tensor& input, RecordingGap& gap);
     Result commitBlock(const RecordingGap& gap);
     Result writeTiming(const BlockTiming& timing);
@@ -68,6 +69,7 @@ struct Fbh5WriterImpl : public Module::Impl, public DynamicConfig<Fbh5Writer> {
     bool blockWritten = false;
 
     RecordingSource source;
+    RecordingPhaseCenter phaseCenter;
     std::filesystem::path partialPath;
 
     const void* registeredBuffer = nullptr;

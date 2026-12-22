@@ -17,6 +17,7 @@ extern "C" {
 #include <jetstream/detail/module_impl.hh>
 #include <jetstream/tools/snapshot.hh>
 
+#include "../phase_center.hh"
 #include "../recording_source.hh"
 #include "../recording_timeline.hh"
 
@@ -39,6 +40,12 @@ struct Uvh5AntennaInfo {
     std::array<F64, 3> position = {0.0, 0.0, 0.0};
 };
 
+struct Uvh5EarthOrientation {
+    F64 pmXArcsec = 0.0;
+    F64 pmYArcsec = 0.0;
+    F64 ut1Utc = 0.0;
+};
+
 struct Uvh5Metadata {
     std::string telescopeName;
     F64 latitude = 0.0;
@@ -51,19 +58,10 @@ struct Uvh5Metadata {
     F64 instanceBandwidth = 0.0;
     U64 instanceChannelCount = 0;
 
-    F64 pointingRa = 0.0;
-    F64 pointingDec = 0.0;
-    std::string pointingSourceName;
-    bool driftScan = false;
-    F64 pointingAzimuth = 0.0;
-    F64 pointingElevation = 0.0;
+    RecordingPhaseCenter phaseCenter;
 
     U64 packetTimestampOffset = 0;
     F64 sampleTimespan = 0.0;
-
-    F64 iersPmXArcsec = 0.0;
-    F64 iersPmYArcsec = 0.0;
-    F64 iersUt1Utc = 0.0;
 
     bool valid = false;
 };
@@ -81,8 +79,9 @@ struct Uvh5WriterImpl : public Module::Impl, public DynamicConfig<Uvh5Writer> {
     U64 getChunkCounter() const;
 
  protected:
-    Result loadMetadata();
-    Result refreshDynamicMetadata(const U64& timestamp);
+    Result loadMetadata(U64 timestamp);
+    Result loadEarthOrientation(U64 timestamp, Uvh5EarthOrientation& iers);
+    Result refreshDynamicMetadata(U64 timestamp, Uvh5EarthOrientation& iers);
     Result prepareIntegration(U64 timestamp, F64 durationSeconds, bool missing);
     void updateBandwidth(const U64 deltaBytes);
     Result publishRecording(const BlockTiming& firstBlock);

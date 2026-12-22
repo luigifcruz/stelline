@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cmath>
@@ -6,12 +7,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
 #include <jetstream/backend/base.hh>
+#include <jetstream/config.hh>
 #include <jetstream/domains/core/ones_tensor/block.hh>
 #include <jetstream/flowgraph.hh>
 #include <jetstream/flowgraph_view.hh>
@@ -27,6 +30,7 @@
 #include "module_impl.hh"
 #include "radiointerferometryc99.h"
 #include "helpers.hh"
+#include "phase_center_helpers.hh"
 
 using namespace Jetstream;
 using namespace Jetstream::Testing;
@@ -177,11 +181,87 @@ TEST_CASE("UVH5 writer block creates its inert child module",
     REQUIRE(flowgraph.destroy() == Result::SUCCESS);
 }
 
-TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
-          "[stelline][uvh5_writer][block][timing][cuda]") {
+TEST_CASE("UVH5 keeps the catalog, apparent coordinates and UVW coherent through encoder jumps",
+          "[stelline][uvh5_writer][uvh5_reader][phase_center][block][cuda]") {
 #if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
     SKIP("Stelline was not built with CUDA support.");
 #else
+    BackendGuard guard;
+    Backend::Config config;
+    config.headless = true;
+    REQUIRE(Backend::Initialize<DeviceType::CPU>(config) == Result::SUCCESS);
+    REQUIRE(Backend::Initialize<DeviceType::CUDA>(config) == Result::SUCCESS);
+    for (const auto& target : kScans) {
+        CAPTURE(target.name);
+        const ScratchDirectory scratch;
+        const auto clean = scratch.path / "clean.uvh5";
+        const auto noisy = scratch.path / "noisy.uvh5";
+        for (const bool jitter : {false, true}) {
+            RecordScan<Blocks::Uvh5Writer>(jitter ? noisy : clean, target, jitter, {1, 3, 2, 4}, "CF32",
+                [](Flowgraph& graph) {
+                    SetObservation(graph);
+                    auto& env = graph.environment();
+                    REQUIRE(env.set("observation.iers.pm_x_arcsec", RealValue{0.15}, 16000) == Result::SUCCESS);
+                    REQUIRE(env.set("observation.iers.pm_y_arcsec", RealValue{0.25}, 16000) == Result::SUCCESS);
+                    REQUIRE(env.set("observation.iers.ut1_utc", RealValue{0.35}, 16000) == Result::SUCCESS);
+                });
+        }
+        const hid_t a = H5Fopen(clean.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        const hid_t b = H5Fopen(noisy.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        REQUIRE(a >= 0);
+        REQUIRE(b >= 0);
+        for (const auto file : {a, b}) {
+            CHECK(ReadText(file, "/Header/version") == "1.1");
+            CHECK(ReadText(file, "/Header/extra_keywords/cyberether_version") == JETSTREAM_VERSION_STR);
+            CHECK(ReadDataset<I32>(file, "/Header/Ntimes") == std::vector<I32>{3});
+            CHECK(ReadDataset<I32>(file, "/Header/phase_center_id_array") == std::vector<I32>(9, 0));
+            CHECK(ReadText(file, "/Header/phase_center_catalog/0/cat_type") == target.mode());
+            CHECK(ReadText(file, "/Header/phase_center_catalog/0/cat_name") == target.name);
+            CHECK(ReadText(file, "/Header/phase_center_catalog/0/cat_frame") == (target.drift() ? "altaz" : "icrs"));
+            CHECK(ReadDataset<F64>(file, "/Header/phase_center_catalog/0/cat_lon") == std::vector<F64>{target.longitude});
+            CHECK(ReadDataset<F64>(file, "/Header/phase_center_catalog/0/cat_lat") == std::vector<F64>{target.latitude});
+        }
+        for (const auto* key : {"/Header/time_array", "/Header/phase_center_app_ra", "/Header/phase_center_app_dec",
+                                "/Header/phase_center_frame_pa", "/Header/uvw_array"}) {
+            CAPTURE(key);
+            CHECK(ReadDataset<F64>(a, key) == ReadDataset<F64>(b, key));
+        }
+        const auto ra = ReadDataset<F64>(a, "/Header/phase_center_app_ra");
+        const auto dec = ReadDataset<F64>(a, "/Header/phase_center_app_dec");
+        const auto times = ReadDataset<F64>(a, "/Header/time_array");
+        REQUIRE(ra.size() == 9);
+        REQUIRE(dec.size() == 9);
+        REQUIRE(times.size() == 9);
+        if (target.drift()) {
+            CHECK(ra[0] != ra[3]);
+            CHECK(dec[0] == dec[3]);
+            const auto uvw = ReadDataset<F64>(a, "/Header/uvw_array");
+            REQUIRE(uvw.size() == 27);
+            CHECK(std::equal(uvw.begin(), uvw.begin() + 18, uvw.begin() + 9));
+        } else {
+            double az, zd, ha, expectedDec, observedRa, origins;
+            REQUIRE(eraAtco13(target.longitude, target.latitude, 0., 0., 0., 0., times[3], 0., 0.35,
+                              kLongitude, kLatitude, kAltitude, 0.15 * ERFA_DAS2R, 0.25 * ERFA_DAS2R,
+                              0., 0., 0., 0., &az, &zd, &ha, &expectedDec, &observedRa, &origins) >= 0);
+            CHECK_THAT(ra[3], Catch::Matchers::WithinAbs(eraAnp(observedRa - origins), 1e-14));
+            CHECK_THAT(dec[3], Catch::Matchers::WithinAbs(expectedDec, 1e-14));
+        }
+        REQUIRE(H5Fclose(a) >= 0);
+        REQUIRE(H5Fclose(b) >= 0);
+        CheckScanPlayback<Blocks::Uvh5Reader>(noisy, target);
+    }
+#endif
+}
+
+TEST_CASE("UVH5 writer pads valid RF gaps and rejects metadata changes before writing any rows",
+          "[stelline][uvh5_writer][block][timing][phase_center][cuda]") {
+#if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
+    SKIP("Stelline was not built with CUDA support.");
+#else
+    enum class Failure { Epoch, RepointInGap, MissingIersInGap, MissingIersAtInput, InvalidIersInGap };
+    const auto failure = GENERATE(Failure::Epoch, Failure::RepointInGap, Failure::MissingIersInGap,
+                                  Failure::MissingIersAtInput, Failure::InvalidIersInGap);
+    CAPTURE(failure);
     BackendGuard backendGuard;
     Backend::Config backendConfig;
     backendConfig.headless = true;
@@ -195,6 +275,18 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
         Flowgraph flowgraph;
         REQUIRE(flowgraph.create({}, nullptr, nullptr, nullptr) == Result::SUCCESS);
         SetObservation(flowgraph);
+        auto& env = flowgraph.environment();
+        if (failure == Failure::RepointInGap) {
+            SetEnvironment(flowgraph, "observation.phase_center.mode", "sidereal");
+            SetEnvironment(flowgraph, "observation.phase_center.source_name", "TEST");
+            SetEnvironment(flowgraph, "observation.phase_center.ra", 1.25);
+            SetEnvironment(flowgraph, "observation.phase_center.dec", 0.5);
+        } else {
+            // The original legacy direction must survive encoder jumps, including across a gap.
+            REQUIRE(env.set("observatory.antenna.1a.pointing.ra", RealValue{1.2501}, kBlockDuration) == Result::SUCCESS);
+            REQUIRE(env.set("observatory.antenna.1a.pointing.dec", RealValue{0.4999}, kBlockDuration) == Result::SUCCESS);
+        }
+        REQUIRE(env.set("observation.iers.ut1_utc", RealValue{0.8}, 2 * kBlockDuration, 2 * kBlockDuration) == Result::SUCCESS);
 
         Blocks::OnesTensor sourceConfig;
         sourceConfig.shape = {1, 3, 2, 4};
@@ -233,11 +325,31 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
             REQUIRE(writer.state == Block::State::Created);
         }
 
-        SetEnvironment(flowgraph, "observatory.antenna.1a.tunings.a.fengine.synctime", kSyncTime + 1);
-        REQUIRE(sourceOutput.setAttribute("timestamp", 5 * kBlockDuration) == Result::SUCCESS);
-        REQUIRE(flowgraph.compute() == Result::SUCCESS);
-        REQUIRE(flowgraph.view().block("writer", writer) == Result::SUCCESS);
-        REQUIRE(writer.state == Block::State::Errored);
+        // Blocks 5 and 6 are missing. Block 5 is valid in every gap failure case.
+        constexpr U64 kGapTime = 6 * kBlockDuration;
+        constexpr U64 kInputTime = 7 * kBlockDuration;
+        const std::string iers = "observation.iers.pm_x_arcsec";
+        if (failure == Failure::Epoch) {
+            SetEnvironment(flowgraph, "observatory.antenna.1a.tunings.a.fengine.synctime", kSyncTime + 1);
+        } else if (failure == Failure::RepointInGap) {
+            REQUIRE(env.set("observation.phase_center.ra", RealValue{1.26}, kGapTime, kGapTime) == Result::SUCCESS);
+        } else if (failure == Failure::InvalidIersInGap) {
+            REQUIRE(env.set(iers, RealValue{std::numeric_limits<F64>::quiet_NaN()}, kGapTime, kGapTime) == Result::SUCCESS);
+        } else {
+            const U64 missing = failure == Failure::MissingIersInGap ? kGapTime : kInputTime;
+            REQUIRE(env.clear(iers) == Result::SUCCESS);
+            REQUIRE(env.set(iers, RealValue{0.0}, 0, missing - 1) == Result::SUCCESS);
+            REQUIRE(env.set(iers, RealValue{0.0}, missing + 1) == Result::SUCCESS);
+        }
+        REQUIRE(sourceOutput.setAttribute("timestamp", kInputTime) == Result::SUCCESS);
+        if (failure == Failure::MissingIersInGap || failure == Failure::MissingIersAtInput) {
+            CHECK(flowgraph.compute() == Result::INCOMPLETE);
+        } else {
+            REQUIRE(flowgraph.compute() == Result::SUCCESS);
+            REQUIRE(flowgraph.view().block("writer", writer) == Result::SUCCESS);
+            INFO(writer.diagnostic);
+            CHECK(writer.state == Block::State::Errored);
+        }
 
         REQUIRE(flowgraph.blockDestroy("writer", false) == Result::SUCCESS);
         REQUIRE(flowgraph.blockDestroy("source", false) == Result::SUCCESS);
@@ -265,6 +377,8 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
     const auto samplesPerRow = ReadDataset<U64>(file, "/Header/extra_keywords/rf_samples_per_row");
     REQUIRE(H5Fclose(file) >= 0);
 
+    constexpr size_t kBaselines = 3;
+    REQUIRE(ntimes == std::vector<I32>{5});
     CHECK(catalogRa == std::vector<F64>{1.25});
     CHECK(catalogDec == std::vector<F64>{0.5});
     REQUIRE(apparentRa.size() == times.size());
@@ -282,7 +396,8 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
         CHECK(std::abs(framePositionAngle[row]) > 1e-4);
 
         double azimuth = 0.0, zenithDistance = 0.0, hourAngle = 0.0, declination = 0.0, observedRa = 0.0, origins = 0.0;
-        REQUIRE(eraAtco13(1.25, 0.5, 0.0, 0.0, 0.0, 0.0, times[row], 0.0, 0.0,
+        const F64 ut1Utc = row / kBaselines == 2 ? 0.8 : 0.0;
+        REQUIRE(eraAtco13(1.25, 0.5, 0.0, 0.0, 0.0, 0.0, times[row], 0.0, ut1Utc,
                           kLongitude, kLatitude, kAltitude, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                           &azimuth, &zenithDistance, &hourAngle, &declination, &observedRa, &origins) >= 0);
         const F64 elevation = M_PI / 2.0 - zenithDistance;
@@ -292,7 +407,7 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
         const F64 expectedW = east * std::sin(azimuth) * std::cos(elevation) +
                               north * std::cos(azimuth) * std::cos(elevation) +
                               up * std::sin(elevation);
-        if (row % 3 == 0) {
+        if (row % kBaselines == 0) {
             const F64* baseline = &trackedUvw[(row + 1) * 3];
             CHECK_THAT(baseline[2], Catch::Matchers::WithinAbs(expectedW, 1e-4));
             CHECK_THAT(baseline[0] * baseline[0] + baseline[1] * baseline[1],
@@ -303,9 +418,7 @@ TEST_CASE("UVH5 writer pads an RF gap in the file and stops on an epoch change",
     CHECK(synctime == std::vector<U64>{static_cast<U64>(kSyncTime)});
     CHECK(samplesPerRow == std::vector<U64>{kBlockDuration});
 
-    constexpr size_t kBaselines = 3;
     constexpr size_t kSamplesPerIntegration = kBaselines * 2 * 4;
-    REQUIRE(ntimes == std::vector<I32>{5});
     REQUIRE(frequencies == std::vector<F64>{1000.5e6, 1001.5e6});
     REQUIRE(channelWidths == std::vector<F64>{1e6, 1e6});
     REQUIRE(times.size() == 5 * kBaselines);

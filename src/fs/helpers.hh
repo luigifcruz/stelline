@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <system_error>
@@ -33,31 +34,41 @@ struct RecordingGrid {
     U64 samplesPerRow = 0;
 };
 
-inline herr_t WriteRecordingGrid(const hid_t location, const bool datasets, const RecordingGrid& grid) {
-    const auto write = [&](const char* name, const hid_t type, const void* value) -> herr_t {
-        const hid_t space = H5Screate(H5S_SCALAR);
-        if (space < 0) {
-            return -1;
-        }
-        const hid_t id = datasets
-                             ? H5Dcreate2(location, name, type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)
-                             : H5Acreate2(location, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
-        herr_t status = -1;
-        if (id >= 0) {
-            status = datasets ? H5Dwrite(id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, value) : H5Awrite(id, type, value);
-            if ((datasets ? H5Dclose(id) : H5Aclose(id)) < 0) {
-                status = -1;
-            }
-        }
-        if (H5Sclose(space) < 0) {
+inline herr_t WriteRecordingScalar(const hid_t location, const bool datasets, const char* name,
+                                   const hid_t type, const void* value) {
+    const hid_t space = H5Screate(H5S_SCALAR);
+    if (space < 0) {
+        return -1;
+    }
+    const hid_t id = datasets
+                         ? H5Dcreate2(location, name, type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)
+                         : H5Acreate2(location, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+    herr_t status = -1;
+    if (id >= 0) {
+        status = datasets ? H5Dwrite(id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, value) : H5Awrite(id, type, value);
+        if ((datasets ? H5Dclose(id) : H5Aclose(id)) < 0) {
             status = -1;
         }
-        return status;
-    };
+    }
+    return H5Sclose(space) < 0 ? -1 : status;
+}
 
-    if (write("rf_start_sample", H5T_NATIVE_UINT64, &grid.startSample) < 0 ||
-        write("synctime", H5T_NATIVE_UINT64, &grid.synctime) < 0 ||
-        write("rf_samples_per_row", H5T_NATIVE_UINT64, &grid.samplesPerRow) < 0) {
+inline herr_t WriteRecordingString(const hid_t location, const bool datasets, const char* name, const char* value) {
+    const hid_t type = H5Tcopy(H5T_C_S1);
+    if (type < 0) {
+        return -1;
+    }
+    herr_t status = H5Tset_size(type, std::strlen(value));
+    if (status >= 0) {
+        status = WriteRecordingScalar(location, datasets, name, type, value);
+    }
+    return H5Tclose(type) < 0 ? -1 : status;
+}
+
+inline herr_t WriteRecordingGrid(const hid_t location, const bool datasets, const RecordingGrid& grid) {
+    if (WriteRecordingScalar(location, datasets, "rf_start_sample", H5T_NATIVE_UINT64, &grid.startSample) < 0 ||
+        WriteRecordingScalar(location, datasets, "synctime", H5T_NATIVE_UINT64, &grid.synctime) < 0 ||
+        WriteRecordingScalar(location, datasets, "rf_samples_per_row", H5T_NATIVE_UINT64, &grid.samplesPerRow) < 0) {
         return -1;
     }
     return 0;

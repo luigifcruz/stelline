@@ -3,7 +3,7 @@ directory = filterbankc99
 url = https://github.com/MydonSolutions/filterbankc99.git
 revision = h5_read
 depth = 1
-diff_files = filterbankc99/hdf5_dep.diff
+diff_files = filterbankc99/hdf5_dep.diff, filterbankc99/source_name.diff
 
 [provide]
 filterbankc99 = lib_filterbankc99_dep

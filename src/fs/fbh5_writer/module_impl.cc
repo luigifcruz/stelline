@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <limits>
 #include <new>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -14,6 +13,7 @@
 #include <hdf5.h>
 
 #include <jetstream/backend/devices/cuda/helpers.hh>
+#include <jetstream/config.hh>
 #include <jetstream/memory/axis.hh>
 
 #include "../helpers.hh"
@@ -200,6 +200,17 @@ Result Fbh5WriterImpl::create() {
     dataOpen = true;
     maskOpen = true;
 
+    const hid_t data = fbh5File.ds_data.D_id;
+    JST_HDF5_CHECK(WriteRecordingString(data, false, "cyberether_version", JETSTREAM_VERSION_STR), [&] {
+        JST_ERROR("[MODULE_FBH5_WRITER] Failed to write the CyberEther version. Error {}.", err);
+    });
+
+    // SIGPROC start angles are also present when tracking a sidereal source.
+    const char* mode = phaseCenter.driftScan() ? "driftscan" : "sidereal";
+    JST_HDF5_CHECK(WriteRecordingString(data, false, "phase_center_mode", mode), [&] {
+        JST_ERROR("[MODULE_FBH5_WRITER] Failed to write the phase center mode. Error {}.", err);
+    });
+
     mask = static_cast<uint8_t*>(H5DSmalloc(&fbh5File.ds_mask));
     if (!mask) {
         JST_ERROR("[MODULE_FBH5_WRITER] Failed to allocate the FBH5 mask dataset buffer.");
@@ -215,7 +226,8 @@ Result Fbh5WriterImpl::create() {
 }
 
 Result Fbh5WriterImpl::loadHeaderMetadata(const Tensor& input) {
-    if (!ReadBlockTiming(input)) {
+    const auto timing = ReadBlockTiming(input);
+    if (!timing) {
         JST_ERROR("[MODULE_FBH5_WRITER] Recording requires U64 'timestamp' and positive U64 'duration' input attributes.");
         return Result::ERROR;
     }
@@ -237,71 +249,75 @@ Result Fbh5WriterImpl::loadHeaderMetadata(const Tensor& input) {
     header.fch1 = frequencies->first;
     header.foff = frequencies->step;
 
-    return loadPointing();
+    return loadPointing(timing->timestamp);
 }
 
-Result Fbh5WriterImpl::loadPointing() {
+Result Fbh5WriterImpl::loadPointing(const U64 timestamp) {
+    constexpr auto tag = "[MODULE_FBH5_WRITER]";
+    const auto& env = *environment();
     struct {
         std::string value;
         JST_SERDES(value);
     } text;
 
-    struct {
-        F64 value = 0.0;
-        JST_SERDES(value);
-    } real;
-
-    const auto require = [&](const std::string& key, auto& value) {
-        if (!environment()->tryGet(key, value)) {
-            JST_ERROR("[MODULE_FBH5_WRITER] Missing required '{}' environment value.", key);
-            return false;
-        }
-        return true;
-    };
-
     filterbank_header_t& header = fbh5File.header;
-    if (!require("observatory.name", text)) {
+    if (!env.tryGet("observatory.name", text)) {
+        JST_ERROR("[MODULE_FBH5_WRITER] Missing required 'observatory.name' environment value.");
         return Result::INCOMPLETE;
     }
     header.telescope_id = text.value == "ATA" ? kSigprocAtaTelescopeId : 0;
 
-    const auto pointing = jst::fmt::format("observatory.antenna.{}.pointing", source.antenna);
-    if (!require(pointing + ".source_name", text)) {
-        return Result::INCOMPLETE;
-    }
-    std::strncpy(header.source_name, text.value.c_str(), sizeof(header.source_name) - 1);
+    JST_CHECK(ResolvePhaseCenter(env, tag, source.antenna, timestamp, phaseCenter,
+                                 LegacyDriftPolicy::OptionalStartAngles));
+    std::strncpy(header.source_name, phaseCenter.sourceName.c_str(), sizeof(header.source_name) - 1);
     header.source_name[sizeof(header.source_name) - 1] = '\0';
 
-    const auto read = [&](const char* name, const bool required, std::optional<F64>& degrees) {
-        const auto key = pointing + "." + name;
-        if (!environment()->tryGet(key, real)) {
-            if (required) {
-                JST_ERROR("[MODULE_FBH5_WRITER] Missing required '{}' environment value.", key);
-                return Result::INCOMPLETE;
-            }
-            return Result::SUCCESS;
+    const std::string pointing = "observatory.antenna." + source.antenna + ".pointing.";
+    if (phaseCenter.driftScan()) {
+        // Optional equatorial snapshot. A missing pair has no celestial interpretation.
+        const std::string prefix = phaseCenter.legacy() ? pointing : "observation.phase_center.";
+        header.src_raj = header.src_dej = std::numeric_limits<F64>::quiet_NaN();
+        if (env.has(prefix + "ra", timestamp) && env.has(prefix + "dec", timestamp)) {
+            F64 ra, dec;
+            JST_CHECK(ReadPhaseAngle(env, tag, prefix + "ra", timestamp, ra));
+            JST_CHECK(ReadPhaseAngle(env, tag, prefix + "dec", timestamp, dec));
+            header.src_raj = ra * 12.0 / M_PI;
+            header.src_dej = dec * 180.0 / M_PI;
         }
-        if (!std::isfinite(real.value)) {
-            JST_ERROR("[MODULE_FBH5_WRITER] Invalid '{}' environment value.", key);
-            return Result::ERROR;
+    } else {
+        header.src_raj = phaseCenter.longitude * 12.0 / M_PI;
+        header.src_dej = phaseCenter.latitude * 180.0 / M_PI;
+    }
+
+    // Reserve -1 for absent azimuths. A measured -1 degree is 359 degrees.
+    const auto azimuthDegrees = [](const F64 radians) {
+        F64 degrees = std::fmod(radians, 2.0 * M_PI) * 180.0 / M_PI;
+        if (degrees < 0.0) {
+            degrees += 360.0;
         }
-        degrees = real.value * 180.0 / M_PI;
-        return Result::SUCCESS;
+        return degrees >= 360.0 ? 0.0 : degrees;
     };
-
-    std::optional<F64> rightAscension;
-    std::optional<F64> declination;
-    std::optional<F64> azimuth;
-    std::optional<F64> elevation;
-    JST_CHECK(read("ra", true, rightAscension));
-    JST_CHECK(read("dec", true, declination));
-    JST_CHECK(read("az", false, azimuth));
-    JST_CHECK(read("el", false, elevation));
-
-    header.src_raj = *rightAscension / 15.0;
-    header.src_dej = *declination;
-    header.az_start = azimuth.value_or(kUnknownAngle);
-    header.za_start = elevation ? 90.0 - *elevation : kUnknownAngle;
+    if (phaseCenter.driftScan() && !phaseCenter.legacy()) {
+        header.az_start = azimuthDegrees(phaseCenter.longitude);
+        header.za_start = 90.0 - phaseCenter.latitude * 180.0 / M_PI;
+    } else {
+        header.az_start = header.za_start = kUnknownAngle;
+        const auto az = HorizontalReadback(env, pointing, "az", timestamp);
+        const auto el = HorizontalReadback(env, pointing, "el", timestamp);
+        F64 angle;
+        if (env.has(az, timestamp)) {
+            JST_CHECK(ReadPhaseAngle(env, tag, az, timestamp, angle));
+            header.az_start = azimuthDegrees(angle);
+        }
+        if (env.has(el, timestamp)) {
+            JST_CHECK(ReadPhaseAngle(env, tag, el, timestamp, angle));
+            header.za_start = 90.0 - angle * 180.0 / M_PI;
+        }
+        if (!std::isfinite(header.src_raj) && (!env.has(az, timestamp) || !env.has(el, timestamp))) {
+            JST_ERROR("[MODULE_FBH5_WRITER] Legacy parked source requires a complete position.");
+            return Result::INCOMPLETE;
+        }
+    }
     return Result::SUCCESS;
 }
 
@@ -309,6 +325,12 @@ Result Fbh5WriterImpl::planBlock(const Tensor& input, RecordingGap& gap) {
     JST_CHECK(timeline.plan(input, "[MODULE_FBH5_WRITER]", gap));
 
     JST_CHECK(CheckRecordingSource(*environment(), "[MODULE_FBH5_WRITER]", source));
+    for (U64 block = 0; block < gap.missingBlocks; ++block) {
+        JST_CHECK(CheckPhaseCenter(*environment(), "[MODULE_FBH5_WRITER]", source.antenna,
+                                   gap.firstMissing + block * gap.timing.duration, phaseCenter));
+    }
+    JST_CHECK(CheckPhaseCenter(*environment(), "[MODULE_FBH5_WRITER]", source.antenna,
+                               gap.timing.timestamp, phaseCenter));
 
     if (!blockWritten) {
         JST_CHECK(writeTiming(gap.timing));

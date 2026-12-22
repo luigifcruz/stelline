@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <string>
+#include <jetstream/flowgraph_environment.hh>
 #include <jetstream/memory/types.hh>
 #include <jetstream/parser.hh>
 
@@ -32,12 +34,33 @@ struct AntennaCoordinates {
 };
 
 struct AntennaPointing {
-    F64 ra;
-    F64 dec;
+    std::optional<F64> ra;
+    std::optional<F64> dec;
+    std::optional<F64> az;
+    std::optional<F64> el;
     std::string source_name;
+    std::string mode;
 
-    JST_SERDES(ra, dec, source_name);
+    JST_SERDES(ra, dec, az, el, source_name, mode);
 };
+
+// Environment keys are exact strings. Keep the nested observatory metadata
+// and publish the individual Nexus keys, removing axes from the previous frame.
+inline Result PublishPhaseCenter(Flowgraph::Environment& env, const AntennaPointing& pointing) {
+    Parser::Map fields;
+    if (!pointing.mode.empty()) {
+        JST_CHECK(pointing.serialize(fields));
+    }
+    for (const auto* field : {"source_name", "mode", "ra", "dec", "az", "el"}) {
+        const std::string key = std::string("observation.phase_center.") + field;
+        if (fields.contains(field)) {
+            JST_CHECK(env.set(key, Parser::Map{{"value", fields.at(field)}}));
+        } else {
+            JST_CHECK(env.clear(key));
+        }
+    }
+    return Result::SUCCESS;
+}
 
 struct AntennaDetails {
     std::string name;

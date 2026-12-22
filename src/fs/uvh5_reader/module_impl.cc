@@ -55,8 +55,24 @@ Result Uvh5ReaderImpl::publishMetadata(const UVH5_header_t* header, const bool& 
     if (access_phase_center) {
         // phase_center_id_array is incrementally read,
         // index 0 is always appropriate
-        int catalog_index = header->phase_center_id_array[0];
-        UVH5_phase_center_t phase_center = header->phase_center_catalog[catalog_index];
+        const int catalog_index = header->phase_center_id_array[0];
+        if (catalog_index < 0 || catalog_index >= header->_phase_center_catalog_length) {
+            JST_ERROR("[MODULE_UVH5_READER] Invalid phase center ID {}.", catalog_index);
+            return Result::ERROR;
+        }
+        const auto& center = header->phase_center_catalog[catalog_index];
+        AntennaPointing pointing;
+        pointing.source_name = center.name && *center.name ? center.name : "Unknown";
+        if (center.type == UVH5_PHASE_CENTER_DRIFTSCAN || (center.frame && std::strcmp(center.frame, "altaz") == 0)) {
+            pointing.mode = "driftscan";
+            pointing.az = center.lon;
+            pointing.el = center.lat;
+        } else if (center.type == UVH5_PHASE_CENTER_SIDEREAL) {
+            pointing.mode = "sidereal";
+            pointing.ra = center.lon;
+            pointing.dec = center.lat;
+        }
+        JST_CHECK(PublishPhaseCenter(*environment(), pointing));
         for (size_t index = 0; index < header->Nants_telescope; index++) {
             AntennaDetails ant;
     
@@ -71,14 +87,8 @@ Result Uvh5ReaderImpl::publishMetadata(const UVH5_header_t* header, const bool& 
             ant.position.x = header->antenna_positions[(3*index)+0];
             ant.position.y = header->antenna_positions[(3*index)+1];
             ant.position.z = header->antenna_positions[(3*index)+2];
-            ant.pointing.ra = phase_center.lon;
-            ant.pointing.dec = phase_center.lat;
-            if (phase_center.name != NULL && strlen(phase_center.name) > 0) {
-                ant.pointing.source_name = phase_center.name;
-            } else {
-                ant.pointing.source_name = "Unknown";
-            }
-            
+            ant.pointing = pointing;
+
             ant.tunings.push_back(tuning);
             info.antennas.push_back(ant);
         }

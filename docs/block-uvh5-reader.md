@@ -13,7 +13,7 @@ The block is idle until `playing` is enabled. At that point it starts iterating 
 
  Currently the `/Data/flags` and `/Data/nsamples` datasets are not read from the file.
 
-The observational header fields (source name, coordinates, channel frequencies etc) are pushed to the flowgraph environment under the `observatory` key.
+The reader publishes the nested `observatory` header. On each read it uses the first phase center ID in the batch to publish each antenna's `pointing` and the matching `observation.phase_center.*` keys. A `sidereal` entry supplies `source_name`, `mode = sidereal`, `ra` and `dec`. A `driftscan` or `altaz` entry supplies `source_name`, `mode = driftscan`, `az` and `el`. All coordinates are catalog values in radians; axes from the previous frame are cleared. Other catalog types without an `altaz` frame clear all six `observation.phase_center.*` keys.
 
 ## Configuration
 

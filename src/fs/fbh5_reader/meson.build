@@ -4,3 +4,5 @@ src_lst += files([
     'module_impl_native_cpu.cc',
     'module_impl_native_cuda.cc',
 ])
+
+plugin_test_lst += files('block_tests.cc')
