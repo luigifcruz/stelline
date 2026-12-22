@@ -11,13 +11,15 @@ The UVH5 Writer is the recording sink of a correlator pipeline. It takes integra
 
 The block is idle until `recording` is enabled. At that point it assembles the complete UVH5 header from the flowgraph environment: telescope identity and location, the antenna table with positions and diameters, the baseline ordering, the frequency axis derived from the instance band, and the phase center. Recording refuses to start while any required key is missing, which prevents writing files with silent metadata gaps.
 
-The phase center follows the ATA delay engine and is chosen when recording starts. While the first antenna tracks a source, the catalog entry is `sidereal` in ICRS at the pointing right ascension and declination. When its pointing source is `AzEl` or `Stay put`, the antennas are parked, the delays follow a fixed horizontal direction, and the entry is `driftscan` in the `altaz` frame at the pointing azimuth and elevation. The catalog entry stays fixed for the whole file, so a pointing change during a recording is not supported, and parked recordings assume every antenna, including the delay engine's reference antenna, is parked at the same azimuth and elevation.
+Each file has **one phase center**. The writer freezes the scan direction at creation in `/Header/phase_center_catalog/0`: `sidereal` in ICRS J2000 at the commanded RA and Dec, or `driftscan` in `altaz` at a fixed azimuth and elevation. Parked recordings assume all antennas, including the delay engine's reference antenna, share that direction.
 
-Each input tensor must carry a `timestamp` attribute. The writer uses the F-engine sync time and sample period from the environment to write the integration midpoint as a UTC Julian Date. It refreshes the time-dependent metadata (pointing and Earth orientation), computes the baseline UVW coordinates, and appends the integration. Closing the flowgraph finalizes the file.
+Each input tensor must carry a `timestamp` attribute. The writer uses the F-engine sync time and sample period to write the integration midpoint as a UTC Julian Date. For each integration it checks the phase center and refreshes Earth orientation at the RF timestamp. Apparent RA/Dec, frame position angle and baseline UVW are computed from catalog entry 0 and may evolve with time. Every row has phase center ID 0. Closing the flowgraph finalizes the file.
 
 Each input tensor must also carry `duration`, the number of F-engine samples it covers. The integration time is that duration multiplied by the F-engine sample period, and the first written integration establishes the grid. When a later integration reveals a gap, the writer inserts zero visibilities with flags set and zero sample weights at the missing times. It does not pad before the first or after the last integration. `/Header/extra_keywords` records the exact integer grid as `rf_start_sample` (the F-engine sample count where the first integration starts), `synctime`, and `rf_samples_per_row`. A change to the F-engine band or clock, a backwards or off-grid timestamp, change in duration, or gap larger than 1,024 integrations stops the recording before anything is appended and requires a new recording.
 
 The frequency axis is derived rather than configured. The instance band defines the coarse channel range, and the input frequency dimension must be a whole multiple of that coarse channel count. The multiple is the number of fine channels per coarse channel from the upstream channelizer.
+
+The scalar string `/Header/extra_keywords/cyberether_version` stores the CyberEther SDK version used to build the writer. `/Header/version` identifies the UVH5 file format.
 
 ## Configuration
 
@@ -61,8 +63,25 @@ Read once when recording starts:
 | `observatory.antenna.<name>.position.x` | Antenna position, x axis. |
 | `observatory.antenna.<name>.position.y` | Antenna position, y axis. |
 | `observatory.antenna.<name>.position.z` | Antenna position, z axis. |
-| `observatory.antenna.<name>.pointing.az` | Phase center azimuth in radians when the pointing source is `AzEl` or `Stay put`. |
-| `observatory.antenna.<name>.pointing.el` | Phase center elevation in radians when the pointing source is `AzEl` or `Stay put`. |
+
+### Phase center
+
+If any of the following keys is present at creation, the writer selects the instance's command from the [Nexus Bridge](/docs/block-nexus-bridge). It never completes a partial commanded coordinate pair with antenna readings.
+
+| Key | Purpose |
+|---|---|
+| `observation.phase_center.source_name` | Required catalog name or `radec...` label. |
+| `observation.phase_center.mode` | `sidereal` or `driftscan`. If omitted or empty, `AzEl` and `Stay put` imply `driftscan`; other names imply `sidereal`. |
+| `observation.phase_center.ra`, `.dec` | Finite ICRS J2000 radians, required for sidereal tracking only. |
+| `observation.phase_center.az`, `.el` | Finite horizontal radians for a fixed driftscan. Supplying either requires both. |
+
+For a passive driftscan such as `Stay put`, both commanded horizontal axes are absent. The writer takes the first antenna's parked direction from `observatory.antenna.<name>.pointing.actual_az` and `.actual_el`, falling back independently to `.az` and `.el`. Both axes are required at creation. If **all six** command keys are absent, the writer uses the first antenna's legacy `pointing.source_name` and `pointing.ra`/`.dec`, or `pointing.az`/`.el` for `AzEl` and `Stay put`.
+
+The writer stops before appending an integration if the selected namespace disappears or changes, the source or mode changes, or a fixed scan becomes passive or vice versa. A commanded coordinate change greater than `1e-12` radians also stops the recording. RA and azimuth wrap modulo `2π`; Dec and elevation are compared directly to their initial values. Passive and legacy encoder jitter is ignored after creation. Start a new file for a new phase center.
+
+Before padding a gap, the writer checks the phase center and all three Earth orientation values for every missing integration and the incoming integration. A failed check leaves the file unchanged. Missing Earth orientation values return `INCOMPLETE`; non-finite values return `ERROR`.
+
+### Frequency, timing and Earth orientation
 
 Read when recording starts and checked again before every input. The recording stops if any of them goes missing or becomes invalid, or if the first antenna, the tuning, the set of bands, the merged band range, or the clock changes:
 
@@ -83,14 +102,9 @@ Re-read per input timestamp:
 
 | Key | Purpose |
 |---|---|
-| `observatory.antenna.<name>.pointing.ra` | Phase center right ascension in radians. |
-| `observatory.antenna.<name>.pointing.dec` | Phase center declination in radians. |
-| `observatory.antenna.<name>.pointing.source_name` | Phase center source name. |
 | `observation.iers.pm_x_arcsec` | Polar motion, x component. |
 | `observation.iers.pm_y_arcsec` | Polar motion, y component. |
 | `observation.iers.ut1_utc` | The offset from UTC to UT1. |
-
-The pointing keys are read from the first antenna of the observation. In a live deployment all of these come from the [Nexus Bridge](/docs/block-nexus-bridge).
 
 ## Metrics
 

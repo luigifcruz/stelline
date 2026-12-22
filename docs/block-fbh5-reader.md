@@ -11,7 +11,9 @@ The FBH5 reader is the source of an offline beamformed-data post-processing pipe
 
 The block is idle until `playing` is enabled. At that point it starts iterating through the `/data` in chunks of `batchSize`, producing tensors with shape `{T=batchSize, P=NIFs, F=NFreqs}` where the last 2 dimensions reflect the data shape within the file. The `batchSize` must be an integer factor of the T dimension in the data. The same chunking happens for the `/mask` dataset that accompanies the data. With the block's device set as CUDA all of this happens via GPUDirect Storage driver. Each compute cycle then steps through the data until it reaches the end at which point it will loop back to the beginning. If `loop` is enabled `playing` will be left enabled and the dataset will repeat, otherwise `playing` will be disabled.
 
-The observational header fields (source name, coordinates, channel frequencies etc) are pushed to the flowgraph environment under the `observatory` key.
+The reader publishes the nested `observatory` header with one beam's `pointing`, and mirrors `source_name`, `mode` and available coordinates to `observation.phase_center.*`. It clears unavailable axes from the previous file. It converts `src_raj` from hours and `src_dej` from degrees to radians. A pair of NaNs means no equatorial snapshot; RA and Dec are omitted.
+
+The reader accepts `sidereal` or `driftscan` in `/data`'s `phase_center_mode` attribute and rejects unknown modes. For older files without the attribute it recognizes `AzEl` and `Stay put` as driftscans and defaults other sources to sidereal. Horizontal start angles alone never select the mode. For driftscans, `az_start` and `90° − za_start` become `az` and `el` in radians when available.
 
 ## Configuration
 

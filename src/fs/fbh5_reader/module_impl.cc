@@ -1,7 +1,7 @@
 #include "module_impl.hh"
 
+#include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 
 #include <hdf5.h>
@@ -11,6 +11,7 @@
 
 #include "../helpers.hh"
 #include "../metadata.hh"
+#include "../phase_center.hh"
 
 extern "C" {
 #include "filterbankc99.h"
@@ -64,13 +65,36 @@ Result Fbh5ReaderImpl::publishMetadata(const filterbank_header_t* header) {
     ant.position.x = 0.0;
     ant.position.y = 0.0;
     ant.position.z = 0.0;
-    ant.pointing.ra = header->src_raj;
-    ant.pointing.dec = header->src_dej;
-    if (strlen(header->source_name) > 0) {
-        ant.pointing.source_name = header->source_name;
-    } else {
-        ant.pointing.source_name = "Unknown";
+    auto& pointing = ant.pointing;
+    pointing.source_name = *header->source_name ? header->source_name : "Unknown";
+    pointing.mode = ParkedSource(pointing.source_name) ? "driftscan" : "sidereal";
+    const hid_t data = fbh5File.ds_data.D_id;
+    char modeKey[] = "phase_center_mode";
+    if (H5Aexists(data, modeKey) > 0) {
+        char* mode = H5DSread_string(data, modeKey);
+        if (!mode) {
+            JST_ERROR("[MODULE_FBH5_READER] Could not read the phase center mode.");
+            return Result::ERROR;
+        }
+        pointing.mode = mode;
+        std::free(mode);
+        if (pointing.mode != "sidereal" && pointing.mode != "driftscan") {
+            JST_ERROR("[MODULE_FBH5_READER] Unknown phase center mode '{}'.", pointing.mode);
+            return Result::ERROR;
+        }
     }
+    if (H5Aexists(data, "src_raj") > 0 && H5Aexists(data, "src_dej") > 0 &&
+        std::isfinite(header->src_raj) && std::isfinite(header->src_dej)) {
+        pointing.ra = header->src_raj * M_PI / 12.0;
+        pointing.dec = header->src_dej * M_PI / 180.0;
+    }
+    if (pointing.mode == "driftscan" && H5Aexists(data, "az_start") > 0 && H5Aexists(data, "za_start") > 0 &&
+        std::isfinite(header->az_start) && std::isfinite(header->za_start) &&
+        header->az_start != -1.0 && header->za_start != -1.0) {
+        pointing.az = header->az_start * M_PI / 180.0;
+        pointing.el = (90.0 - header->za_start) * M_PI / 180.0;
+    }
+    JST_CHECK(PublishPhaseCenter(*environment(), pointing));
 
     ant.tunings.push_back(tuning);
     info.antennas.push_back(ant);

@@ -7,9 +7,11 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <optional>
 
 #include <hdf5.h>
 
+#include <jetstream/config.hh>
 #include <jetstream/memory/axis.hh>
 #include <jetstream/tools/numeric.hh>
 
@@ -87,7 +89,7 @@ Result Uvh5WriterImpl::define() {
     return Result::SUCCESS;
 }
 
-Result Uvh5WriterImpl::loadMetadata() {
+Result Uvh5WriterImpl::loadMetadata(const U64 timestamp) {
     metadata = {};
 
     struct {
@@ -186,51 +188,8 @@ Result Uvh5WriterImpl::loadMetadata() {
         }
     }
 
-    const auto& firstAntenna = metadata.antennas.front().name;
-
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.ra", firstAntenna);
-        if (!environment()->tryGet(key, real)) {
-            JST_ERROR("[MODULE_UVH5_WRITER] Missing required '{}' environment value.", key);
-            return Result::INCOMPLETE;
-        }
-        metadata.pointingRa = real.value;
-    }
-
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.dec", firstAntenna);
-        if (!environment()->tryGet(key, real)) {
-            JST_ERROR("[MODULE_UVH5_WRITER] Missing required '{}' environment value.", key);
-            return Result::INCOMPLETE;
-        }
-        metadata.pointingDec = real.value;
-    }
-
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.source_name", firstAntenna);
-        if (!environment()->tryGet(key, text)) {
-            JST_ERROR("[MODULE_UVH5_WRITER] Missing required '{}' environment value.", key);
-            return Result::INCOMPLETE;
-        }
-        metadata.pointingSourceName = text.value;
-    }
-
-    metadata.driftScan = metadata.pointingSourceName == "AzEl" || metadata.pointingSourceName == "Stay put";
-    if (metadata.driftScan) {
-        for (const auto& [name, value] : {std::pair{"az", &metadata.pointingAzimuth},
-                                          std::pair{"el", &metadata.pointingElevation}}) {
-            const auto key = jst::fmt::format("observatory.antenna.{}.pointing.{}", firstAntenna, name);
-            if (!environment()->tryGet(key, real)) {
-                JST_ERROR("[MODULE_UVH5_WRITER] Missing required '{}' environment value for a parked antenna.", key);
-                return Result::INCOMPLETE;
-            }
-            if (!std::isfinite(real.value)) {
-                JST_ERROR("[MODULE_UVH5_WRITER] Invalid '{}' environment value.", key);
-                return Result::ERROR;
-            }
-            *value = real.value;
-        }
-    }
+    JST_CHECK(ResolvePhaseCenter(*environment(), "[MODULE_UVH5_WRITER]", metadata.antennas.front().name,
+                                 timestamp, metadata.phaseCenter));
 
     JST_CHECK(LoadRecordingSource(*environment(), "[MODULE_UVH5_WRITER]", source));
     metadata.instanceBandCenter = (source.frequencyStop + source.frequencyStart) / 2.0;
@@ -239,24 +198,8 @@ Result Uvh5WriterImpl::loadMetadata() {
     metadata.packetTimestampOffset = static_cast<U64>(source.synctime);
     metadata.sampleTimespan = source.samplePeriod;
 
-    if (!environment()->tryGet("observation.iers.pm_x_arcsec", real)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing required 'observation.iers.pm_x_arcsec' environment value.");
-        return Result::INCOMPLETE;
-    }
-    metadata.iersPmXArcsec = real.value;
-
-    if (!environment()->tryGet("observation.iers.pm_y_arcsec", real)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing required 'observation.iers.pm_y_arcsec' environment value.");
-        return Result::INCOMPLETE;
-    }
-    metadata.iersPmYArcsec = real.value;
-
-    if (!environment()->tryGet("observation.iers.ut1_utc", real)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing required 'observation.iers.ut1_utc' environment value.");
-        return Result::INCOMPLETE;
-    }
-    metadata.iersUt1Utc = real.value;
-
+    Uvh5EarthOrientation iers;
+    JST_CHECK(loadEarthOrientation(timestamp, iers));
     metadata.valid = true;
 
     return Result::SUCCESS;
@@ -284,69 +227,38 @@ Result Uvh5WriterImpl::prepareIntegration(const U64 timestamp,
     return Result::SUCCESS;
 }
 
-Result Uvh5WriterImpl::refreshDynamicMetadata(const U64& timestamp) {
+Result Uvh5WriterImpl::refreshDynamicMetadata(const U64 timestamp, Uvh5EarthOrientation& iers) {
     if (!metadata.valid || metadata.antennas.empty()) {
         JST_ERROR("[MODULE_UVH5_WRITER] UVH5 metadata is not initialized.");
         return Result::INCOMPLETE;
     }
 
-    const auto& firstAntenna = metadata.antennas.front().name;
+    JST_CHECK(loadEarthOrientation(timestamp, iers));
+    return CheckPhaseCenter(*environment(), "[MODULE_UVH5_WRITER]", metadata.antennas.front().name,
+                            timestamp, metadata.phaseCenter);
+}
 
-    struct {
-        F64 value = 0.0;
-        JST_SERDES(value);
-    } real;
-
-    struct {
-        std::string value;
-        JST_SERDES(value);
-    } text;
-
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.ra", firstAntenna);
-        if (!environment()->tryGet(key, real, timestamp)) {
+Result Uvh5WriterImpl::loadEarthOrientation(const U64 timestamp, Uvh5EarthOrientation& iers) {
+    const auto read = [&](const char* key, F64& value) {
+        struct {
+            std::optional<F64> value;
+            JST_SERDES(value);
+        } real;
+        if (!environment()->tryGet(key, real, timestamp) || !real.value) {
             JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value '{}' for timestamp {}.", key, timestamp);
             return Result::INCOMPLETE;
         }
-        metadata.pointingRa = real.value;
-    }
-
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.dec", firstAntenna);
-        if (!environment()->tryGet(key, real, timestamp)) {
-            JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value '{}' for timestamp {}.", key, timestamp);
-            return Result::INCOMPLETE;
+        if (!std::isfinite(*real.value)) {
+            JST_ERROR("[MODULE_UVH5_WRITER] Invalid environment value '{}' for timestamp {}.", key, timestamp);
+            return Result::ERROR;
         }
-        metadata.pointingDec = real.value;
-    }
+        value = *real.value;
+        return Result::SUCCESS;
+    };
 
-    {
-        const auto key = jst::fmt::format("observatory.antenna.{}.pointing.source_name", firstAntenna);
-        if (!environment()->tryGet(key, text, timestamp)) {
-            JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value '{}' for timestamp {}.", key, timestamp);
-            return Result::INCOMPLETE;
-        }
-        metadata.pointingSourceName = text.value;
-    }
-
-    if (!environment()->tryGet("observation.iers.pm_x_arcsec", real, timestamp)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value 'observation.iers.pm_x_arcsec' for timestamp {}.", timestamp);
-        return Result::INCOMPLETE;
-    }
-    metadata.iersPmXArcsec = real.value;
-
-    if (!environment()->tryGet("observation.iers.pm_y_arcsec", real, timestamp)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value 'observation.iers.pm_y_arcsec' for timestamp {}.", timestamp);
-        return Result::INCOMPLETE;
-    }
-    metadata.iersPmYArcsec = real.value;
-
-    if (!environment()->tryGet("observation.iers.ut1_utc", real, timestamp)) {
-        JST_ERROR("[MODULE_UVH5_WRITER] Missing environment value 'observation.iers.ut1_utc' for timestamp {}.", timestamp);
-        return Result::INCOMPLETE;
-    }
-    metadata.iersUt1Utc = real.value;
-
+    JST_CHECK(read("observation.iers.pm_x_arcsec", iers.pmXArcsec));
+    JST_CHECK(read("observation.iers.pm_y_arcsec", iers.pmYArcsec));
+    JST_CHECK(read("observation.iers.ut1_utc", iers.ut1Utc));
     return Result::SUCCESS;
 }
 
@@ -404,7 +316,12 @@ Result Uvh5WriterImpl::create() {
         return Result::ERROR;
     }
 
-    JST_CHECK(loadMetadata());
+    const auto timing = ReadBlockTiming(inputs().at("input").tensor);
+    if (!timing) {
+        JST_ERROR("[MODULE_UVH5_WRITER] Recording requires U64 'timestamp' and positive U64 'duration' input attributes.");
+        return Result::ERROR;
+    }
+    JST_CHECK(loadMetadata(timing->timestamp));
 
     const U64 expectedFrequencyCount = expectedShape[kFrequencyAxis];
     if (expectedFrequencyCount > static_cast<U64>(std::numeric_limits<I32>::max())) {
@@ -505,18 +422,17 @@ Result Uvh5WriterImpl::create() {
     UVH5Hadmin(header);
     UVH5Hmalloc_phase_center_catalog(header, 1);
 
-    header->phase_center_catalog[0].name = const_cast<char*>(metadata.pointingSourceName.c_str());
-    if (metadata.driftScan) {
-        header->phase_center_catalog[0].type = UVH5_PHASE_CENTER_DRIFTSCAN;
-        header->phase_center_catalog[0].lon = metadata.pointingAzimuth;
-        header->phase_center_catalog[0].lat = metadata.pointingElevation;
-        header->phase_center_catalog[0].frame = const_cast<char*>("altaz");
+    auto& catalog = header->phase_center_catalog[0];
+    catalog.name = metadata.phaseCenter.sourceName.data();
+    catalog.lon = metadata.phaseCenter.longitude;
+    catalog.lat = metadata.phaseCenter.latitude;
+    if (metadata.phaseCenter.driftScan()) {
+        catalog.type = UVH5_PHASE_CENTER_DRIFTSCAN;
+        catalog.frame = const_cast<char*>("altaz");
     } else {
-        header->phase_center_catalog[0].type = UVH5_PHASE_CENTER_SIDEREAL;
-        header->phase_center_catalog[0].lon = metadata.pointingRa;
-        header->phase_center_catalog[0].lat = metadata.pointingDec;
-        header->phase_center_catalog[0].frame = const_cast<char*>("icrs");
-        header->phase_center_catalog[0].epoch = 2000.0;
+        catalog.type = UVH5_PHASE_CENTER_SIDEREAL;
+        catalog.frame = const_cast<char*>("icrs");
+        catalog.epoch = 2000.0;
     }
 
     header->instrument = header->telescope_name;
@@ -619,6 +535,10 @@ Result Uvh5WriterImpl::create() {
         std::free(uvh5File.visdata);
         uvh5File.visdata = nullptr;
     }
+
+    JST_HDF5_CHECK(WriteRecordingString(uvh5File.keywords_id, true, "cyberether_version", JETSTREAM_VERSION_STR), [&] {
+        JST_ERROR("[MODULE_UVH5_WRITER] Failed to write the CyberEther version. Error {}.", err);
+    });
 
     bytesWritten.publish(0);
 

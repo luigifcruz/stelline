@@ -39,6 +39,12 @@ The bridge sends the token as `Authorization: Bearer <token>` on every request. 
 
 The block mirrors every metadata key published by Nexus verbatim, including the `observatory.*`, `observation.*`, and `instance.*` families consumed by the writer blocks, and additionally publishes its own status.
 
+Nexus keeps the scan command for each recorder instance under `observation.phase_center.*`. It supplies `source_name`, `mode` (`sidereal` or `driftscan`), and ICRS J2000 `ra` and `dec` in radians for sidereal tracking. A fixed driftscan includes `az` and `el` in radians. A passive `Stay put` scan omits both; the writers freeze the first antenna's parked horizontal readback at creation.
+
+Individual dish readbacks are under `observatory.antenna.<name>.pointing.actual_{ra,dec,az,el}` (radians) and `actual_source_name`. Older snapshots with no phase-center keys use legacy `pointing.*`. The [UVH5 Writer](/docs/block-uvh5-writer) and [FBH5 Writer](/docs/block-fbh5-writer) pin the chosen metadata source and require a new file for a change of phase center.
+
+Use separate flowgraphs for live Nexus metadata and file playback. Both readers publish `observation.phase_center.*` and clear unused keys, so playback can overwrite the live command in a shared environment.
+
 Published flowgraph environment keys:
 
 | Key | Description |

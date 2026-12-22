@@ -29,7 +29,8 @@ struct Uvh5WriterImplNativeCuda : public Uvh5WriterImpl,
     Result computeSubmit(const cudaStream_t& stream) override;
 
  private:
-    Result appendIntegration(U64 timestamp, F64 durationSeconds, const void* data, bool missing);
+    Result appendIntegration(U64 timestamp, F64 durationSeconds, const Uvh5EarthOrientation& iers,
+                             const void* data, bool missing);
 };
 
 Result Uvh5WriterImplNativeCuda::validate() {
@@ -108,21 +109,29 @@ Result Uvh5WriterImplNativeCuda::computeSubmit(const cudaStream_t& stream) {
     }
     const F64 durationSeconds = static_cast<F64>(gap.timing.duration) * metadata.sampleTimespan;
 
+    // Validate the entire gap and input before writing any rows. Keep each
+    // timestamp's IERS values so appending never re-reads live metadata.
+    Uvh5EarthOrientation inputIers;
+    JST_CHECK(refreshDynamicMetadata(gap.timing.timestamp, inputIers));
     if (gap.missingBlocks != 0) {
+        std::vector<Uvh5EarthOrientation> missingIers;
         std::vector<CF32> missingData;
         try {
+            missingIers.resize(gap.missingBlocks);
             missingData.resize(input.size(), CF32{});
         } catch (const std::bad_alloc&) {
-            JST_ERROR("[MODULE_UVH5_WRITER_NATIVE_CUDA] Failed to allocate the missing-visibility buffer.");
+            JST_ERROR("[MODULE_UVH5_WRITER_NATIVE_CUDA] Failed to allocate the gap padding buffers.");
             return Result::ERROR;
         }
-        U64 missingTimestamp = gap.firstMissing;
+        const auto timestamp = [&](U64 block) { return gap.firstMissing + block * gap.timing.duration; };
         for (U64 block = 0; block < gap.missingBlocks; ++block) {
-            JST_CHECK(appendIntegration(missingTimestamp, durationSeconds, missingData.data(), true));
-            missingTimestamp += gap.timing.duration;
+            JST_CHECK(refreshDynamicMetadata(timestamp(block), missingIers[block]));
+        }
+        for (U64 block = 0; block < gap.missingBlocks; ++block) {
+            JST_CHECK(appendIntegration(timestamp(block), durationSeconds, missingIers[block], missingData.data(), true));
         }
     }
-    JST_CHECK(appendIntegration(gap.timing.timestamp, durationSeconds, input.data(), false));
+    JST_CHECK(appendIntegration(gap.timing.timestamp, durationSeconds, inputIers, input.data(), false));
     timeline.commit(gap);
     JST_CHECK(publishRecording(gap.timing));
 
@@ -146,10 +155,10 @@ Result Uvh5WriterImplNativeCuda::computeSubmit(const cudaStream_t& stream) {
 
 Result Uvh5WriterImplNativeCuda::appendIntegration(const U64 timestamp,
                                                    const F64 durationSeconds,
+                                                   const Uvh5EarthOrientation& iers,
                                                    const void* data,
                                                    const bool missing) {
     JST_CHECK(prepareIntegration(timestamp, durationSeconds, missing));
-    JST_CHECK(refreshDynamicMetadata(timestamp));
 
     UVH5_header_t* header = &uvh5File.header;
     const F64 longitudeRad = calc_rad_from_degree(header->longitude);
@@ -161,11 +170,12 @@ Result Uvh5WriterImplNativeCuda::appendIntegration(const U64 timestamp,
     double hourAngleRad = 0.0;
     double declinationRad = 0.0;
 
-    if (metadata.driftScan) {
-        eraAe2hd(metadata.pointingAzimuth, metadata.pointingElevation, latitudeRad, &hourAngleRad, &declinationRad);
+    const auto& center = header->phase_center_catalog[0];
+    if (center.type == UVH5_PHASE_CENTER_DRIFTSCAN) {
+        eraAe2hd(center.lon, center.lat, latitudeRad, &hourAngleRad, &declinationRad);
         double tai1 = 0.0, tai2 = 0.0, tt1 = 0.0, tt2 = 0.0, ut11 = 0.0, ut12 = 0.0;
         if (eraUtctai(julianDate, 0.0, &tai1, &tai2) < 0 || eraTaitt(tai1, tai2, &tt1, &tt2) != 0 ||
-            eraUtcut1(julianDate, 0.0, metadata.iersUt1Utc, &ut11, &ut12) < 0) {
+            eraUtcut1(julianDate, 0.0, iers.ut1Utc, &ut11, &ut12) < 0) {
             JST_ERROR("[MODULE_UVH5_WRITER_NATIVE_CUDA] Failed to convert the integration time to UT1 and TT.");
             return Result::ERROR;
         }
@@ -173,11 +183,11 @@ Result Uvh5WriterImplNativeCuda::appendIntegration(const U64 timestamp,
         apparentRightAscension = eraAnp(localSiderealTime - hourAngleRad);
         apparentDeclination = declinationRad;
     } else {
-        const double polarMotionX = metadata.iersPmXArcsec * ERFA_DAS2R;
-        const double polarMotionY = metadata.iersPmYArcsec * ERFA_DAS2R;
+        const double polarMotionX = iers.pmXArcsec * ERFA_DAS2R;
+        const double polarMotionY = iers.pmYArcsec * ERFA_DAS2R;
         double azimuth = 0.0, zenithDistance = 0.0, observedRightAscension = 0.0, equationOfOrigins = 0.0;
-        if (eraAtco13(metadata.pointingRa, metadata.pointingDec, 0.0, 0.0, 0.0, 0.0,
-                      julianDate, 0.0, metadata.iersUt1Utc,
+        if (eraAtco13(center.lon, center.lat, 0.0, 0.0, 0.0, 0.0,
+                      julianDate, 0.0, iers.ut1Utc,
                       longitudeRad, latitudeRad, header->altitude,
                       polarMotionX, polarMotionY,
                       0.0, 0.0, 0.0, 0.0,
@@ -202,7 +212,7 @@ Result Uvh5WriterImplNativeCuda::appendIntegration(const U64 timestamp,
                 offsetDeclination = -ERFA_DPI - offsetDeclination;
             }
             if (eraAtoc13("R", offsetRightAscension, offsetDeclination,
-                          julianDate, 0.0, metadata.iersUt1Utc,
+                          julianDate, 0.0, iers.ut1Utc,
                           longitudeRad, latitudeRad, header->altitude,
                           polarMotionX, polarMotionY,
                           0.0, 0.0, 0.0, 0.0,

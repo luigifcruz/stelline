@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include <jetstream/backend/base.hh>
+#include <jetstream/config.hh>
 
 #include <jetstream/domains/core/duplicate/block.hh>
 #include <jetstream/domains/core/multiply_constant/block.hh>
@@ -28,6 +30,7 @@
 
 #include "module_impl.hh"
 #include "helpers.hh"
+#include "phase_center_helpers.hh"
 
 using namespace Jetstream;
 using namespace Jetstream::Testing;
@@ -100,6 +103,19 @@ F64 ReadAttribute(const hid_t dataset, const char* name) {
     REQUIRE(H5Aread(attribute, H5T_NATIVE_DOUBLE, &value) >= 0);
     REQUIRE(H5Aclose(attribute) >= 0);
     return value;
+}
+
+std::string ReadStringAttribute(const hid_t object, const char* name) {
+    const hid_t attribute = H5Aopen(object, name, H5P_DEFAULT);
+    REQUIRE(attribute >= 0);
+    const hid_t type = H5Aget_type(attribute);
+    REQUIRE(type >= 0);
+    REQUIRE(H5Tget_class(type) == H5T_STRING);
+    std::string value(H5Tget_size(type), '\0');
+    REQUIRE(H5Aread(attribute, type, value.data()) >= 0);
+    REQUIRE(H5Tclose(type) >= 0);
+    REQUIRE(H5Aclose(attribute) >= 0);
+    return value.c_str();
 }
 #endif
 
@@ -338,14 +354,9 @@ TEST_CASE("FBH5 writer records RF start time, sample time, and channel frequenci
     const F64 declination = ReadAttribute(data, "src_dej");
     const F64 azimuth = ReadAttribute(data, "az_start");
     const F64 zenithAngle = ReadAttribute(data, "za_start");
-    const hid_t sourceAttribute = H5Aopen(data, "source_name", H5P_DEFAULT);
-    REQUIRE(sourceAttribute >= 0);
-    const hid_t sourceType = H5Aget_type(sourceAttribute);
-    REQUIRE(sourceType >= 0);
-    std::string sourceName(H5Tget_size(sourceType), '\0');
-    REQUIRE(H5Aread(sourceAttribute, sourceType, sourceName.data()) >= 0);
-    REQUIRE(H5Tclose(sourceType) >= 0);
-    REQUIRE(H5Aclose(sourceAttribute) >= 0);
+    CHECK(ReadStringAttribute(file, "VERSION") == "1.0");
+    CHECK(ReadStringAttribute(data, "cyberether_version") == JETSTREAM_VERSION_STR);
+    const auto sourceName = ReadStringAttribute(data, "source_name");
     const U64 startSample = ReadIntegerAttribute<U64>(data, "rf_start_sample", H5T_NATIVE_UINT64);
     const U64 synctime = ReadIntegerAttribute<U64>(data, "synctime", H5T_NATIVE_UINT64);
     const U64 samplesPerRow = ReadIntegerAttribute<U64>(data, "rf_samples_per_row", H5T_NATIVE_UINT64);
@@ -365,7 +376,7 @@ TEST_CASE("FBH5 writer records RF start time, sample time, and channel frequenci
     CHECK(barycentric == 0.0);
     CHECK(pulsarcentric == 0.0);
     CHECK(telescopeId == 9.0);
-    CHECK(sourceName.c_str() == std::string("TEST"));
+    CHECK(sourceName == "TEST");
     CHECK_THAT(rightAscension, WithinAbs(6.0, 1e-12));
     CHECK_THAT(declination, WithinAbs(30.0, 1e-12));
     CHECK_THAT(azimuth, WithinAbs(180.0, 1e-12));
@@ -519,8 +530,8 @@ TEST_CASE("FBH5 writer publishes nothing until a block is recorded",
 #endif
 }
 
-TEST_CASE("FBH5 writer records without azimuth and elevation",
-          "[stelline][fbh5_writer][block][timing][cuda]") {
+TEST_CASE("FBH5 writer accepts legacy equatorial or parked horizontal coordinates alone",
+          "[stelline][fbh5_writer][block][timing][phase_center][cuda]") {
 #if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
     SKIP("Stelline was not built with CUDA support.");
 #else
@@ -532,11 +543,21 @@ TEST_CASE("FBH5 writer records without azimuth and elevation",
 
     const ScratchDirectory scratch;
     const auto path = scratch.path / "horizontal.fbh5";
+    const std::string sourceName = GENERATE("TEST", "AzEl", "Stay put");
+    CAPTURE(sourceName);
+    const bool horizontalOnly = sourceName == "Stay put";
 
     {
         Flowgraph flowgraph;
         REQUIRE(flowgraph.create({}, nullptr, nullptr, nullptr) == Result::SUCCESS);
-        SetObservation(flowgraph, false);
+        SetObservation(flowgraph, horizontalOnly);
+        const std::string pointing = "observatory.antenna.1a.pointing.";
+        SetEnvironment(flowgraph, pointing + "source_name", sourceName);
+        if (horizontalOnly) {
+            REQUIRE(flowgraph.environment().clear(pointing + "ra") == Result::SUCCESS);
+            REQUIRE(flowgraph.environment().clear(pointing + "dec") == Result::SUCCESS);
+            SetEnvironment(flowgraph, pointing + "az", -M_PI / 180.0);
+        }
 
         Blocks::OnesTensor sourceConfig;
         sourceConfig.shape = {2, 1, 4, 1};
@@ -574,6 +595,15 @@ TEST_CASE("FBH5 writer records without azimuth and elevation",
         REQUIRE(writer.state == Block::State::Created);
         REQUIRE(flowgraph.compute() == Result::SUCCESS);
 
+        if (horizontalOnly) {
+            SetEnvironment(flowgraph, pointing + "az", -M_PI / 180.0 + 0.0001);
+            SetEnvironment(flowgraph, pointing + "el", M_PI / 3.0 - 0.0001);
+            REQUIRE(sourceOutput.setAttribute("timestamp", kBlockDuration) == Result::SUCCESS);
+            REQUIRE(flowgraph.compute() == Result::SUCCESS);
+            REQUIRE(flowgraph.view().block("writer", writer) == Result::SUCCESS);
+            REQUIRE(writer.state == Block::State::Created);
+        }
+
         REQUIRE(flowgraph.blockDestroy("writer", false) == Result::SUCCESS);
         REQUIRE(flowgraph.blockDestroy("device", false) == Result::SUCCESS);
         REQUIRE(flowgraph.blockDestroy("source", false) == Result::SUCCESS);
@@ -584,11 +614,23 @@ TEST_CASE("FBH5 writer records without azimuth and elevation",
     REQUIRE(file >= 0);
     const hid_t data = H5Dopen(file, "data", H5P_DEFAULT);
     REQUIRE(data >= 0);
-    CHECK(ReadAttribute(data, "az_start") == -1.0);
-    CHECK(ReadAttribute(data, "za_start") == -1.0);
-    CHECK_THAT(ReadAttribute(data, "src_raj"), Catch::Matchers::WithinAbs(6.0, 1e-12));
+    CHECK(ReadStringAttribute(data, "source_name") == sourceName);
+    if (horizontalOnly) {
+        CHECK_THAT(ReadAttribute(data, "az_start"), Catch::Matchers::WithinAbs(359.0, 1e-12));
+        CHECK_THAT(ReadAttribute(data, "za_start"), Catch::Matchers::WithinAbs(30.0, 1e-12));
+        CHECK(std::isnan(ReadAttribute(data, "src_raj")));
+        CHECK(std::isnan(ReadAttribute(data, "src_dej")));
+    } else {
+        CHECK(ReadAttribute(data, "az_start") == -1.0);
+        CHECK(ReadAttribute(data, "za_start") == -1.0);
+        CHECK_THAT(ReadAttribute(data, "src_raj"), Catch::Matchers::WithinAbs(6.0, 1e-12));
+        CHECK_THAT(ReadAttribute(data, "src_dej"), Catch::Matchers::WithinAbs(30.0, 1e-12));
+    }
     REQUIRE(H5Dclose(data) >= 0);
     REQUIRE(H5Fclose(file) >= 0);
+    if (horizontalOnly) {
+        CheckScanPlayback<Blocks::Fbh5Reader>(path, {Scan::Passive, sourceName, 359.0 * M_PI / 180.0, M_PI / 3.0});
+    }
 #endif
 }
 
@@ -773,6 +815,83 @@ std::vector<T> ReadAll(const hid_t file, const char* name, const hid_t type) {
 }  // namespace
 #endif
 
+TEST_CASE("FBH5 freezes the phase center, distinguishes start angles and plays back radians",
+          "[stelline][fbh5_writer][fbh5_reader][phase_center][block][cuda]") {
+#if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
+    SKIP("Stelline was not built with CUDA support.");
+#else
+    using Catch::Matchers::WithinAbs;
+    BackendGuard guard;
+    Backend::Config config;
+    config.headless = true;
+    REQUIRE(Backend::Initialize<DeviceType::CPU>(config) == Result::SUCCESS);
+    REQUIRE(Backend::Initialize<DeviceType::CUDA>(config) == Result::SUCCESS);
+    for (const auto& target : kScans) {
+        CAPTURE(target.name);
+        const ScratchDirectory scratch;
+        for (const bool jitter : {false, true}) {
+            CAPTURE(jitter);
+            const auto path = scratch.path / (jitter ? "noisy.fbh5" : "clean.fbh5");
+            RecordScan<Blocks::Fbh5Writer>(path, target, jitter, {2, 1, 4, 1}, "F32",
+                                           [](Flowgraph& graph) { SetObservation(graph); });
+            const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(file >= 0);
+            const hid_t data = H5Dopen(file, "data", H5P_DEFAULT);
+            REQUIRE(data >= 0);
+            CHECK(ReadAll<F32>(file, "data", H5T_NATIVE_FLOAT).size() == 3 * 2 * 4);
+            CHECK(ReadAll<U8>(file, "mask", H5T_NATIVE_UINT8).size() == 3 * 2 * 4);
+            CHECK(ReadStringAttribute(data, "source_name") == target.name);
+            const F64 ra = ReadAttribute(data, "src_raj");
+            const F64 dec = ReadAttribute(data, "src_dej");
+            if (target.drift()) {
+                CHECK(std::isnan(ra));
+                CHECK(std::isnan(dec));
+            } else {
+                CHECK_THAT(ra, WithinAbs(target.longitude * 12.0 / M_PI, 1e-14));
+                CHECK_THAT(dec, WithinAbs(target.latitude * 180.0 / M_PI, 1e-14));
+            }
+            const F64 az = target.drift() ? target.longitude : 1.6;
+            const F64 el = target.drift() ? target.latitude : 0.65;
+            CHECK_THAT(ReadAttribute(data, "az_start"), WithinAbs(az * 180.0 / M_PI, 1e-12));
+            CHECK_THAT(ReadAttribute(data, "za_start"), WithinAbs(90.0 - el * 180.0 / M_PI, 1e-12));
+            REQUIRE(H5Dclose(data) >= 0);
+            REQUIRE(H5Fclose(file) >= 0);
+            CheckScanPlayback<Blocks::Fbh5Reader>(path, target);
+        }
+    }
+#endif
+}
+
+TEST_CASE("FBH5 preserves a minus-one-degree azimuth through driftscan playback",
+          "[stelline][fbh5_writer][fbh5_reader][phase_center][azimuth][block][cuda]") {
+#if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
+    SKIP("Stelline was not built with CUDA support.");
+#else
+    BackendGuard guard;
+    Backend::Config config;
+    config.headless = true;
+    REQUIRE(Backend::Initialize<DeviceType::CPU>(config) == Result::SUCCESS);
+    REQUIRE(Backend::Initialize<DeviceType::CUDA>(config) == Result::SUCCESS);
+    const auto scan = GENERATE(Scan::Fixed, Scan::Passive);
+    const PhaseCenterScan target{scan, scan == Scan::Fixed ? "AzEl" : "Stay put", -M_PI / 180.0, M_PI / 4.0};
+    CAPTURE(target.name);
+    const ScratchDirectory scratch;
+    const auto path = scratch.path / "azimuth.fbh5";
+    RecordScan<Blocks::Fbh5Writer>(path, target, false, {2, 1, 4, 1}, "F32",
+                                   [](Flowgraph& graph) { SetObservation(graph); });
+
+    const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    REQUIRE(file >= 0);
+    const hid_t data = H5Dopen(file, "data", H5P_DEFAULT);
+    REQUIRE(data >= 0);
+    CHECK_THAT(ReadAttribute(data, "az_start"), Catch::Matchers::WithinAbs(359.0, 1e-12));
+    CHECK_THAT(ReadAttribute(data, "za_start"), Catch::Matchers::WithinAbs(45.0, 1e-12));
+    REQUIRE(H5Dclose(data) >= 0);
+    REQUIRE(H5Fclose(file) >= 0);
+    CheckScanPlayback<Blocks::Fbh5Reader>(path, {scan, target.name, 359.0 * M_PI / 180.0, target.latitude});
+#endif
+}
+
 TEST_CASE("Independently started band recordings stitch on one RF grid",
           "[stelline][fbh5_writer][block][timing][cuda]") {
 #if !defined(STELLINE_DEVICE_CUDA_AVAILABLE) || !defined(JETSTREAM_BACKEND_CUDA_AVAILABLE)
@@ -809,6 +928,7 @@ TEST_CASE("Independently started band recordings stitch on one RF grid",
     REQUIRE(file >= 0);
     const hid_t data = H5Dopen(file, "data", H5P_DEFAULT);
     REQUIRE(data >= 0);
+    CHECK(ReadStringAttribute(data, "cyberether_version") == JETSTREAM_VERSION_STR);
     const U64 startSample = ReadIntegerAttribute<U64>(data, "rf_start_sample", H5T_NATIVE_UINT64);
     const F64 nchans = ReadAttribute(data, "nchans");
     const F64 fch1 = ReadAttribute(data, "fch1");
